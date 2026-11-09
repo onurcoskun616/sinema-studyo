@@ -515,7 +515,9 @@ http.createServer(async (req, res) => {
     fs.createReadStream(f).pipe(res);
   } catch (e) {
     console.error(req.method, url.pathname, e);
-    if (!res.headersSent) send(res, 500, { error: e.message });
+    let msg = e.message;
+    if (/exceed_.*quota|restricted/i.test(msg)) msg = 'Supabase projesi kota aşımı nedeniyle kilitlendi (ücretsiz plan 1 GB depolama sınırı aşıldı). Supabase panelinden yer açın ya da planı yükseltin.';
+    if (!res.headersSent) send(res, 500, { error: msg });
   }
 }).listen(PORT, () => {
   console.log('Sinema Stüdyosu çalışıyor:', publicBase());

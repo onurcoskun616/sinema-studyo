@@ -23,11 +23,11 @@ async function render() {
   $('#top').hidden = h === '#/giris';
   document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', (a.dataset.nav === 'list' && h === '#/') || (a.dataset.nav === 'panel' && h === '#/panel') || (a.dataset.nav === 'new' && h === '#/yeni')));
   try {
-    if (h === '#/giris') return loginView();
-    if (h === '#/yeni') return newView();
-    if (h === '#/panel') return panelView();
-    if (h.startsWith('#/p/')) return projectView(h.slice(4));
-    return listView();
+    if (h === '#/giris') return await loginView();
+    if (h === '#/yeni') return await newView();
+    if (h === '#/panel') return await panelView();
+    if (h.startsWith('#/p/')) return await projectView(h.slice(4));
+    return await listView();
   } catch (e) { app.innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
 }
 
