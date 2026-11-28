@@ -15,6 +15,21 @@ Konu yazılır; platform gerisini sırayla yapar ve her aşamada onayınızı is
 
 Her öğe (karakter, kare, ses, klip) tek tek düzeltilip yeniden üretilebilir; önceki aşamaya dönüldüğünde yalnızca değişen kısımlar yeniden üretilir.
 
+## Araştırma dosyaları (dizi bölümleri için)
+
+Uzun bir dizi bölümünün tarihî olayları, videoya geçmeden önce kaynağa dayalı olarak araştırılır (menüde **Araştırma**):
+
+| # | Aşama | Kim yapar |
+| --- | --- | --- |
+| 1 | Kaynak araştırması | 4 ajan paralel, web araması açık: Osmanlı · Mısır/Arap · Avrupa · Levant/Balkan |
+| 2 | Olay kartları | Hakem: raporları birleştirir, kesinlik verir (kesin / rivayet / tartışmalı), kaynaksız iddiaları çıkarır |
+| 3 | Bölüm senaryosu | Senarist: yalnızca onaylı kartlarla, dizi kurallarına göre ("-dı" / "-mış") |
+| 4 | Tarih kontrolü | Bağımsız editör: kartsız iddia, kip, sayı, tarih, kronoloji, dönem hatası |
+| 5 | Video projeleri | Her perde tek tıkla video projesine aktarılır; projenin senaryosu kartlara bağlı kalır |
+
+- Ajanlar `generate.yml` içinde Claude Code ile çalışır; yalnızca `WebSearch` ve `WebFetch` araçları açılır (komut çalıştırma, dosya yazma yok). Bir ajan en fazla 75 dakika çalışır.
+- İstemler ve dizi kuralları: `lib/research.js`. Kurulum: `supabase/sv_research.sql` dosyasını Supabase SQL Editor'da bir kez çalıştırın.
+
 ## Bileşenler
 
 - `server.js` — bağımlılıksız Node 20+ sunucu (API, aşama yöneticisi, arayüz).
@@ -22,7 +37,7 @@ Her öğe (karakter, kare, ses, klip) tek tek düzeltilip yeniden üretilebilir;
 - `public/` — arayüz ve **Yönetim paneli** (API anahtarları, model seçimleri, bağlantı testleri).
 - `worker/generate.mjs` + `.github/workflows/generate.yml` — Claude adımları (`CLAUDE_CODE_OAUTH_TOKEN` depo sırrı).
 - `worker/assemble.mjs` + `.github/workflows/assemble.yml` — ffmpeg kurgusu.
-- Supabase: `egitim-video` projesi içinde ayrı tablolar (`sv_settings`, `sv_projects`, `sv_tasks`, `sv_jobs`, `sv_usage`) ve `sinema` depolama kovası. Tablolar RLS ile korunur; her istek `x-sv-secret` başlığı taşır.
+- Supabase: `egitim-video` projesi içinde ayrı tablolar (`sv_settings`, `sv_projects`, `sv_tasks`, `sv_jobs`, `sv_usage`, `sv_research`) ve `sinema` depolama kovası. Tablolar RLS ile korunur; her istek `x-sv-secret` başlığı taşır.
 
 ## Render ortam değişkenleri
 

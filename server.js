@@ -11,6 +11,7 @@ const settings = require('./lib/settings');
 const fal = require('./lib/fal');
 const eleven = require('./lib/eleven');
 const claude = require('./lib/claude');
+const research = require('./lib/research');
 
 const PORT = process.env.PORT || 3000;
 const publicBase = () => (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
@@ -72,22 +73,24 @@ async function dispatch(workflow, inputs) {
   }
 }
 // Claude istemlerini aboneliğinizle çalışan generate.yml'e gönderir ve sonucu bekler
-async function viaActions(projectId, kind, items, onProgress) {
+async function viaActions(projectId, kind, items, onProgress, opts = {}) {
   const model = await settings.get('claude_model');
   const token = crypto.randomBytes(24).toString('hex');
   const task = await db.insert('sv_tasks', { project_id: projectId, kind, items, model, token });
   await dispatch('generate.yml', { task_id: task.id, token });
-  const deadline = Date.now() + 40 * 60 * 1000;
-  let lastStatus = '';
+  const limitMin = opts.timeoutMin || 40;
+  const t0 = Date.now(), deadline = t0 + limitMin * 60 * 1000;
+  let lastStatus = '', lastDone = -1;
   while (Date.now() < deadline) {
     await sleep(4000);
     const t = await db.one('sv_tasks', `id=eq.${task.id}&select=status,results,error,progress`);
-    if (t.status !== lastStatus && onProgress) { lastStatus = t.status; onProgress(t.status); }
+    const done = t.progress && t.progress.done;
+    if ((t.status !== lastStatus || done !== lastDone) && onProgress) { lastStatus = t.status; lastDone = done; onProgress(t.status, t.progress); }
     if (t.status === 'done') { await db.update('sv_tasks', `id=eq.${task.id}`, { consumed: true }); return t.results; }
     if (t.status === 'failed') throw new Error('Claude (GitHub Actions): ' + (t.error || 'bilinmeyen hata'));
-    if (t.status === 'queued' && Date.now() - deadline + 40 * 60 * 1000 > 6 * 60 * 1000) throw new Error('GitHub Actions işi 6 dakikada başlamadı. Depoda Actions açık mı, generate.yml var mı kontrol edin.');
+    if (t.status === 'queued' && Date.now() - t0 > 6 * 60 * 1000) throw new Error('GitHub Actions işi 6 dakikada başlamadı. Depoda Actions açık mı, generate.yml var mı kontrol edin.');
   }
-  throw new Error('Claude yanıtı 40 dakikada gelmedi');
+  throw new Error(`Claude yanıtı ${limitMin} dakikada gelmedi`);
 }
 async function askClaude(projectId, kind, system, user, onProgress) {
   const [res] = await viaActions(projectId, kind, [{ system, user }], onProgress);
@@ -451,6 +454,180 @@ on('POST', '/api/projects/:id/action', async (req, res, { id }) => {
   send(res, 200, { ok: true });
 });
 
+/* ---------- araştırma dosyaları: kaynak ajanları → hakem → senarist → tarih editörü ---------- */
+const RSTAGES = ['research', 'cards', 'script', 'check', 'done'];
+const RSTAGE_NAMES = { research: 'Kaynak araştırması', cards: 'Olay kartları (hakem)', script: 'Bölüm senaryosu', check: 'Tarih kontrolü', done: 'Tamamlandı' };
+const RFIELDS = ['title', 'period', 'scope', 'seed', 'notes', 'narrator', 'duration', 'agents', 'stage', 'status', 'progress', 'error', 'reports', 'cards', 'dropped', 'gaps', 'summary', 'script', 'review', 'projects'];
+async function rmutate(id, fn) {
+  const key = 'r:' + id;
+  const prev = locks.get(key) || Promise.resolve();
+  let release; const mine = new Promise(r => release = r);
+  locks.set(key, prev.then(() => mine));
+  await prev;
+  try {
+    const r = await db.one('sv_research', `id=eq.${q(id)}`);
+    if (!r) throw new Error('Araştırma dosyası bulunamadı');
+    const before = JSON.stringify(r);
+    const out = await fn(r);
+    if (JSON.stringify(r) !== before) {
+      const patch = {}; for (const k of RFIELDS) patch[k] = r[k];
+      patch.updated_at = now();
+      await db.update('sv_research', `id=eq.${q(id)}`, patch);
+    }
+    return out === undefined ? r : out;
+  } finally { release(); if (locks.get(key) === mine) locks.delete(key); }
+}
+const rprogress = (id, text) => rmutate(id, r => { r.progress = { text }; }).catch(() => {});
+function parseResult(res) {
+  if (!res || res.error) throw new Error((res && res.error) || 'yanıt yok');
+  return claude.extractJson(res.text);
+}
+async function askText(kind, system, user, onProgress) {
+  const [res] = await viaActions(null, kind, [{ system, user }], onProgress);
+  try { return parseResult(res); } catch (e) { throw new Error('Claude: ' + e.message); }
+}
+const queuedText = (st, label) => st === 'running' ? label : 'Claude işi sıraya alındı (GitHub Actions)…';
+
+const RRUN = {
+  // Kaynak ajanları paralel çalışır (web araması açık). only: tek ajanı yeniden çalıştır.
+  async research(id, { only }) {
+    const r = await db.one('sv_research', `id=eq.${q(id)}`);
+    const keys = (only ? [only] : (r.agents || Object.keys(research.AGENTS))).filter(k => research.AGENTS[k]);
+    if (!keys.length) throw new Error('Hiç kaynak ajanı seçilmemiş');
+    const items = keys.map(k => ({ system: research.sourceSystem(k, 40), user: research.sourceUser(r), tools: ['WebSearch', 'WebFetch'], max_turns: 80, timeout_min: 75, agent: k }));
+    await rmutate(id, x => { x.reports = { ...(x.reports || {}) }; for (const k of keys) x.reports[k] = { status: 'working' }; });
+    const results = await viaActions(null, 'research', items, (st, pr) => rprogress(id, st === 'running'
+      ? `${keys.length} kaynak ajanı web'de araştırıyor${pr && pr.total ? ` (${pr.done}/${pr.total} tamamlandı)` : ''}… Bu adım 10–40 dakika sürebilir.`
+      : 'Ajanlar sıraya alındı (GitHub Actions)…'), { timeoutMin: 95 });
+    await rmutate(id, x => {
+      keys.forEach((k, i) => {
+        try { const data = parseResult(results[i]); x.reports[k] = { status: 'done', data, at: now(), events: (data.events || []).length }; }
+        catch (e) { x.reports[k] = { status: 'error', error: e.message.slice(0, 500) }; }
+      });
+    });
+  },
+
+  async cards(id, { feedback }) {
+    const r = await db.one('sv_research', `id=eq.${q(id)}`);
+    if (!feedback && r.cards && r.cards.length) return;
+    if (!Object.values(r.reports || {}).some(v => v && v.data)) throw new Error('Hiçbir ajanın raporu yok; önce kaynak araştırmasını tamamlayın');
+    const j = await askText('referee', research.REFEREE_SYSTEM, research.refereeUser(r, feedback), st => rprogress(id, queuedText(st, 'Hakem raporları karşılaştırıp olay kartlarını hazırlıyor…')));
+    if (!Array.isArray(j.cards) || !j.cards.length) throw new Error('Hakem kart döndürmedi; tekrar deneyin');
+    await rmutate(id, x => {
+      const old = Object.fromEntries((x.cards || []).map(c => [c.id, c]));
+      x.cards = j.cards.map(c => ({ ...c, status: (old[c.id] && old[c.id].status) || 'bekliyor', user_note: (old[c.id] && old[c.id].user_note) || '' }));
+      x.dropped = j.dropped || []; x.gaps = j.gaps || []; x.summary = j.summary || '';
+    });
+  },
+
+  async script(id, { feedback }) {
+    const r = await db.one('sv_research', `id=eq.${q(id)}`);
+    if (!feedback && r.script) return;
+    if (!research.approvedCards(r).length) throw new Error('Onaylı olay kartı yok');
+    const j = await askText('episode', research.WRITER_SYSTEM, research.writerUser(r, feedback), st => rprogress(id, queuedText(st, 'Senarist bölümü yazıyor…')));
+    if (!Array.isArray(j.acts) || !j.acts.length) throw new Error('Senarist perde döndürmedi; tekrar deneyin');
+    let n = 0; j.acts.forEach(a => (a.scenes || []).forEach(s => { s.n = ++n; }));
+    await rmutate(id, x => { x.script = j; x.review = null; });
+  },
+
+  async check(id) {
+    const r = await db.one('sv_research', `id=eq.${q(id)}`);
+    if (!r.script) throw new Error('Kontrol edilecek senaryo yok');
+    const j = await askText('factcheck', research.EDITOR_SYSTEM, research.editorUser(r), st => rprogress(id, queuedText(st, 'Tarih editörü senaryoyu kartlarla karşılaştırıyor…')));
+    await rmutate(id, x => { x.review = { ...j, at: now() }; });
+  },
+  async done() {},
+};
+
+const rrunning = new Set();
+function rstart(id, stage, args) {
+  const key = id + ':' + stage;
+  if (rrunning.has(key)) return;
+  rrunning.add(key);
+  (async () => {
+    try {
+      await rmutate(id, x => { x.stage = stage; x.status = 'working'; x.error = null; x.progress = { text: 'Başlıyor…' }; });
+      await RRUN[stage](id, args || {});
+      await rmutate(id, x => { x.status = 'review'; x.progress = null; });
+    } catch (e) {
+      console.error(`[araştırma ${id}] ${stage}:`, e);
+      await rmutate(id, x => { x.status = 'error'; x.error = e.message; x.progress = null; }).catch(() => {});
+    } finally { rrunning.delete(key); }
+  })();
+}
+async function resumeResearch() {
+  try {
+    const rows = await db.select('sv_research', 'select=id,stage&status=eq.working');
+    for (const r of rows) { console.log('Araştırma sürdürülüyor:', r.id, r.stage); rstart(r.id, r.stage); }
+  } catch (e) { console.error('araştırma resume (sv_research tablosu kurulu mu?)', e.message); }
+}
+
+on('GET', '/api/research', async (req, res) => send(res, 200, await db.select('sv_research', 'select=id,title,period,stage,status,created_at,updated_at&order=created_at.desc&limit=200')));
+on('GET', '/api/research-agents', async (req, res) => send(res, 200, Object.entries(research.AGENTS).map(([k, a]) => ({ k, name: a.name, lens: a.lens, scope: a.scope }))));
+on('POST', '/api/research', async (req, res) => {
+  const b = await readJson(req);
+  if (!b.title || !b.period) return send(res, 400, { error: 'Bölüm adı ve dönem gerekli' });
+  const agents = (Array.isArray(b.agents) ? b.agents : Object.keys(research.AGENTS)).filter(k => research.AGENTS[k]);
+  const r = await db.insert('sv_research', {
+    title: String(b.title).slice(0, 200), period: String(b.period).slice(0, 200), scope: String(b.scope || '').slice(0, 2000),
+    seed: String(b.seed || '').slice(0, 20000), notes: String(b.notes || '').slice(0, 4000), narrator: String(b.narrator || 'Cebertî').slice(0, 100),
+    duration: Math.max(5, Math.min(60, +b.duration || 25)), agents, stage: 'research', status: 'working',
+  });
+  rstart(r.id, 'research');
+  send(res, 200, r);
+});
+on('GET', '/api/research/:id', async (req, res, { id }) => {
+  const r = await db.one('sv_research', `id=eq.${q(id)}`);
+  if (!r) return send(res, 404, { error: 'Araştırma dosyası bulunamadı' });
+  send(res, 200, { ...r, stages: RSTAGES.map(k => ({ k, name: RSTAGE_NAMES[k] })), agent_names: Object.fromEntries(Object.entries(research.AGENTS).map(([k, a]) => [k, a.name])), running: [...rrunning].some(k => k.startsWith(id)) });
+});
+on('DELETE', '/api/research/:id', async (req, res, { id }) => { await db.remove('sv_research', `id=eq.${q(id)}`); send(res, 200, { ok: true }); });
+on('POST', '/api/research/:id/action', async (req, res, { id }) => {
+  const b = await readJson(req);
+  const r = await db.one('sv_research', `id=eq.${q(id)}`);
+  if (!r) return send(res, 404, { error: 'Araştırma dosyası bulunamadı' });
+  if (r.status === 'working') return send(res, 409, { error: 'Bu aşama hâlâ çalışıyor, bitmesini bekleyin' });
+  switch (b.action) {
+    case 'approve': { const next = RSTAGES[RSTAGES.indexOf(r.stage) + 1]; if (!next) break; if (next === 'done') await rmutate(id, x => { x.stage = 'done'; x.status = 'review'; }); else rstart(id, next); break; }
+    case 'retry': rstart(id, r.stage); break;
+    case 'agent': if (!research.AGENTS[b.agent]) return send(res, 400, { error: 'Bilinmeyen ajan' }); rstart(id, 'research', { only: b.agent }); break;
+    case 'regenerate':
+      if (!['cards', 'script'].includes(r.stage)) return send(res, 400, { error: 'Bu aşamada kullanılamaz' });
+      rstart(id, r.stage, { feedback: String(b.feedback || 'Daha iyi bir versiyon yaz.').slice(0, 4000) }); break;
+    case 'fix': // tarih editörünün bulduklarını senariste uygulat
+      if (!r.review || !(r.review.issues || []).length) return send(res, 400, { error: 'Uygulanacak düzeltme yok' });
+      rstart(id, 'script', { feedback: 'Tarih editörünün bulduğu sorunları düzelt: ' + JSON.stringify(r.review.issues) + (r.review.uncovered_cards && r.review.uncovered_cards.length ? ' Senaryoda kullanılmayan kartları da işle: ' + r.review.uncovered_cards.join(', ') : '') });
+      break;
+    case 'goto':
+      if (!RSTAGES.includes(b.stage) || RSTAGES.indexOf(b.stage) > RSTAGES.indexOf(r.stage)) return send(res, 400, { error: 'Geçersiz aşama' });
+      await rmutate(id, x => { x.stage = b.stage; x.status = 'review'; x.error = null; }); break;
+    case 'save': await rmutate(id, x => {
+      for (const k of ['title', 'period', 'scope', 'seed', 'notes', 'narrator']) if (b[k] !== undefined) x[k] = String(b[k]).slice(0, k === 'seed' ? 20000 : 4000);
+      if (b.duration !== undefined) x.duration = Math.max(5, Math.min(60, +b.duration || 25));
+      if (Array.isArray(b.agents)) x.agents = b.agents.filter(k => research.AGENTS[k]);
+      if (Array.isArray(b.cards)) { const m = Object.fromEntries(b.cards.map(c => [c.id, c])); x.cards = (x.cards || []).map(c => m[c.id] ? { ...c, status: ['bekliyor', 'onaylandi', 'cikarildi'].includes(m[c.id].status) ? m[c.id].status : c.status, certainty: ['kesin', 'rivayet', 'tartismali'].includes(m[c.id].certainty) ? m[c.id].certainty : c.certainty, user_note: String(m[c.id].user_note || '').slice(0, 1000) } : c); }
+    }); break;
+    default: return send(res, 400, { error: 'Bilinmeyen işlem' });
+  }
+  send(res, 200, { ok: true });
+});
+// Onaylı senaryonun bir perdesinden video projesi oluştur
+on('POST', '/api/research/:id/project', async (req, res, { id }) => {
+  const b = await readJson(req);
+  const r = await db.one('sv_research', `id=eq.${q(id)}`);
+  if (!r || !r.script) return send(res, 400, { error: 'Önce bölüm senaryosu yazılmalı' });
+  const act = (r.script.acts || [])[+b.act];
+  if (!act) return send(res, 400, { error: 'Perde bulunamadı' });
+  const source = research.projectSource(r, act);
+  const sec = act.scenes.reduce((a, s) => a + (+s.sec || 0), 0);
+  const opts = { duration: Math.max(20, Math.min(300, +b.duration || sec || 180)), aspect: ['1:1', '16:9', '9:16'].includes(b.aspect) ? b.aspect : '16:9', tone: 'sinematik tarih draması, belgesel anlatım', narration: b.narration !== false, notes: `Dizi: Sultan ve Paşa. Anlatıcı: ${r.narrator || 'Cebertî'}. Dizi kuralları: kesin bilgi "-dı", rivayet "-mış"; kanlı ayrıntı yok; döneme aykırı fes, bayrak ve yazı yok.`, source };
+  const topic = `${r.script.title} — ${act.name}: ${act.scenes.map(s => s.what).join(' ')}`.slice(0, 2000);
+  const p = await db.insert('sv_projects', { topic, title: `${r.script.title} · ${act.name}`.slice(0, 60), opts, auto: false, stage: 'script', status: 'working' });
+  await rmutate(id, x => { x.projects = [...(x.projects || []), { id: p.id, act: act.name, at: now() }]; });
+  start(p.id, 'script');
+  send(res, 200, p);
+});
+
 /* ---------- GitHub Actions işçileri için uçlar (tek kullanımlık jetonla) ---------- */
 async function taskFor(id, token) { const t = await db.one('sv_tasks', `id=eq.${q(id)}`); return t && t.token === token ? t : null; }
 on('GET', '/api/task/:id', async (req, res, { id }, url) => {
@@ -523,7 +700,7 @@ http.createServer(async (req, res) => {
   console.log('Sinema Stüdyosu çalışıyor:', publicBase());
   const miss = ['SUPABASE_URL', 'SUPABASE_ANON_KEY', 'SV_SECRET', 'SV_PREFIX', 'ADMIN_PASSWORD'].filter(k => !process.env[k]);
   if (miss.length) console.error('Eksik ortam değişkenleri:', miss.join(', '));
-  else setTimeout(async () => { await selfCheck(); resume(); }, 1500);
+  else setTimeout(async () => { await selfCheck(); resume(); resumeResearch(); }, 1500);
 });
 
 // Açılışta veritabanı ve depolama erişimini doğrula (Render günlüğüne yazar)

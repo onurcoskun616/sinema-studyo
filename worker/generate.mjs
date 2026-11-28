@@ -1,5 +1,6 @@
 // GitHub Actions Claude işçisi: görevdeki istemleri Claude Code (abonelik jetonu) ile çalıştırır,
-// yanıtları uygulamaya geri gönderir. Araç kullanımı kapalıdır; yalnızca metin üretir.
+// yanıtları uygulamaya geri gönderir. Varsayılan olarak araç kullanımı kapalıdır ve yalnızca metin üretilir;
+// bir istem "tools" alanında araç adları verirse (araştırma ajanları: WebSearch, WebFetch) yalnızca o araçlar açılır.
 import { spawn } from 'node:child_process';
 import { writeFile, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -9,18 +10,29 @@ const { TASK_ID, API_BASE, TASK_TOKEN } = process.env;
 const api = p => `${API_BASE.replace(/\/$/, '')}/api/task/${TASK_ID}${p}?token=${TASK_TOKEN}`;
 const CONCURRENCY = 4;
 
-function runClaude(system, user, model, dir, i) {
+const ALLOWED_TOOLS = new Set(['WebSearch', 'WebFetch']); // işçide izin verilen araçlar (komut çalıştırma ve dosya yazma yok)
+
+function runClaude(item, model, dir, i) {
+  const { system, user } = item;
+  const tools = (item.tools || []).filter(t => ALLOWED_TOOLS.has(t));
+  const maxTurns = tools.length ? Math.min(+item.max_turns || 60, 120) : 1;
+  const limitMs = Math.min(+item.timeout_min || 30, 90) * 60 * 1000;
   return new Promise(async (ok) => {
     const sysFile = path.join(dir, `sys-${i}.txt`);
     await writeFile(sysFile, system);
-    const args = ['-p', '--output-format', 'json', '--system-prompt-file', sysFile, '--tools', '', '--max-turns', '1', '--no-session-persistence'];
+    const args = ['-p', '--output-format', 'json', '--system-prompt-file', sysFile, '--tools', tools.join(','), '--max-turns', String(maxTurns), '--no-session-persistence'];
+    if (tools.length) args.push('--allowedTools', tools.join(','));
     if (model) args.push('--model', model);
     const p = spawn('claude', args, { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
-    let out = '', err = '';
+    let out = '', err = '', timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; p.kill('SIGTERM'); }, limitMs);
     p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8'); p.stdout.on('data', d => out += d); p.stderr.on('data', d => err += d);
     p.on('close', code => {
+      clearTimeout(timer);
+      if (timedOut) return ok({ error: `süre aşıldı (${Math.round(limitMs / 60000)} dk)` });
       try {
         const j = JSON.parse(out);
+        if (j.subtype === 'error_max_turns') return ok({ error: `adım sınırına (${maxTurns}) ulaşıldı; araştırma tamamlanamadı` });
         if (j.is_error || code !== 0) return ok({ error: (j.result || err || 'claude hata kodu ' + code).toString().slice(0, 500) });
         ok({ text: j.result, usage: j.usage ? { ...j.usage, cost_usd: j.total_cost_usd || 0 } : null });
       } catch { ok({ error: ('çıktı okunamadı: ' + (err || out)).slice(0, 500) }); }
@@ -39,8 +51,8 @@ async function main() {
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, async () => {
     while (next < items.length) {
       const k = next++; const t0 = Date.now();
-      let res = await runClaude(items[k].system, items[k].user, model, dir, k);
-      if (res.error && /model/i.test(res.error) && model) { console.log('Model reddedildi, varsayılan modelle deneniyor:', res.error); res = await runClaude(items[k].system, items[k].user, null, dir, k); }
+      let res = await runClaude(items[k], model, dir, k);
+      if (res.error && /model/i.test(res.error) && model) { console.log('Model reddedildi, varsayılan modelle deneniyor:', res.error); res = await runClaude(items[k], null, dir, k); }
       results[k] = res;
       console.log(`#${k + 1}: ${res.error ? 'HATA ' + res.error : 'tamam'} (${Math.round((Date.now() - t0) / 1000)} sn)`);
       done++;
